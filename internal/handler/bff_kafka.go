@@ -31,6 +31,10 @@ type KafkaReplyPublisher interface {
 	PublishTo(context.Context, string, []byte, []byte) error
 }
 
+type KafkaHeaderReplyPublisher interface {
+	PublishToWithHeaders(context.Context, string, []byte, []byte, []kafka.Header) error
+}
+
 type BFFKafkaHandler struct {
 	service           BFFService
 	publisher         KafkaReplyPublisher
@@ -171,7 +175,7 @@ func (h *BFFKafkaHandler) Handle(ctx context.Context, message kafka.Message) err
 	if err != nil {
 		return fmt.Errorf("encode BFF Kafka response: %w", err)
 	}
-	if err := h.publisher.PublishTo(ctx, request.ReplyTo, []byte(request.CorrelationID), payload); err != nil {
+	if err := publishReply(ctx, h.publisher, request.ReplyTo, []byte(request.CorrelationID), payload, message.Headers); err != nil {
 		return fmt.Errorf("publish BFF Kafka response: %w", err)
 	}
 	return nil
@@ -436,4 +440,37 @@ func headerValue(headers []kafka.Header, name string) string {
 		}
 	}
 	return ""
+}
+
+// lastHeaderBytes returns a copy of the raw bytes of the last matching header.
+// Spring ReplyingKafkaTemplate appends a 16-byte binary kafka_correlationId
+// header after any user-supplied UTF-8 header, so echoing the last value's
+// exact bytes preserves binary correlation keys intact.
+func lastHeaderBytes(headers []kafka.Header, name string) ([]byte, bool) {
+	for i := len(headers) - 1; i >= 0; i-- {
+		if strings.EqualFold(headers[i].Key, name) && len(headers[i].Value) > 0 {
+			val := make([]byte, len(headers[i].Value))
+			copy(val, headers[i].Value)
+			return val, true
+		}
+	}
+	return nil, false
+}
+
+func publishReply(
+	ctx context.Context,
+	publisher KafkaReplyPublisher,
+	topic string,
+	key []byte,
+	payload []byte,
+	requestHeaders []kafka.Header,
+) error {
+	if hp, ok := publisher.(KafkaHeaderReplyPublisher); ok {
+		if rawCorr, found := lastHeaderBytes(requestHeaders, "kafka_correlationId"); found {
+			return hp.PublishToWithHeaders(ctx, topic, key, payload, []kafka.Header{
+				{Key: "kafka_correlationId", Value: rawCorr},
+			})
+		}
+	}
+	return publisher.PublishTo(ctx, topic, key, payload)
 }

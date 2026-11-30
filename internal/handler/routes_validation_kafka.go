@@ -128,7 +128,7 @@ func (h *RoutesValidationKafkaHandler) Handle(ctx context.Context, message kafka
 	if err != nil {
 		return fmt.Errorf("encode Routes validation response: %w", err)
 	}
-	if err := h.publisher.PublishTo(ctx, request.ReplyTo, []byte(request.CorrelationID), payload); err != nil {
+	if err := publishReply(ctx, h.publisher, request.ReplyTo, []byte(request.CorrelationID), payload, message.Headers); err != nil {
 		return fmt.Errorf("publish Routes validation response: %w", err)
 	}
 	return nil

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -215,4 +216,52 @@ func TestRoutesValidationKafkaHandlerReportsUnsupportedAndPublishErrors(t *testi
 			t.Fatalf("expected publish error, got %v", err)
 		}
 	})
+}
+
+type headerReplyPublisherStub struct {
+	replyPublisherStub
+	headers []kafka.Header
+}
+
+func (p *headerReplyPublisherStub) PublishToWithHeaders(ctx context.Context, topic string, key, payload []byte, headers []kafka.Header) error {
+	p.headers = append([]kafka.Header(nil), headers...)
+	return p.PublishTo(ctx, topic, key, payload)
+}
+
+func TestRoutesValidationKafkaHandlerEchoesLastBinaryKafkaCorrelationID(t *testing.T) {
+	status := domain.BusStatusActive
+	svc := &routeValidationServiceStub{
+		result: domain.BusValidation{
+			BusID:     "123e4567-e89b-12d3-a456-426614174000",
+			Valid:     true,
+			Exists:    true,
+			Available: true,
+			Estado:    &status,
+		},
+	}
+	publisher := &headerReplyPublisherStub{}
+	h, err := NewRoutesValidationKafkaHandler(svc, publisher, []string{"bus.validate.reply"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	springBinaryCorr := []byte{0xcc, 0xf7, 0xcb, 0x4f, 0x15, 0x3c, 0x4b, 0x6c, 0x89, 0x3e, 0x92, 0xc2, 0x26, 0xab, 0xe2, 0x89}
+	msg := kafka.Message{
+		Topic: "bus.validate",
+		Headers: []kafka.Header{
+			{Key: "kafka_correlationId", Value: []byte("ccf7cb4f-153c-4b6c-893e-92c226abe289")},
+			{Key: "kafka_correlationId", Value: springBinaryCorr},
+			{Key: "kafka_replyTopic", Value: []byte("bus.validate.reply")},
+		},
+		Value: []byte(`{"busId":"123e4567-e89b-12d3-a456-426614174000"}`),
+	}
+	if err := h.Handle(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher.headers) != 1 || publisher.headers[0].Key != "kafka_correlationId" {
+		t.Fatalf("expected kafka_correlationId header, got %+v", publisher.headers)
+	}
+	if !bytes.Equal(publisher.headers[0].Value, springBinaryCorr) {
+		t.Fatalf("expected exact 16-byte binary correlationId %x, got %x", springBinaryCorr, publisher.headers[0].Value)
+	}
 }

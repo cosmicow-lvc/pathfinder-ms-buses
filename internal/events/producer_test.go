@@ -1,6 +1,7 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -58,5 +59,40 @@ func TestProducerReportsPublishAndCloseErrors(t *testing.T) {
 	}
 	if err := producer.Close(); !errors.Is(err, closeErr) {
 		t.Fatalf("expected close error, got %v", err)
+	}
+}
+
+func TestProducerPublishToWithHeadersPreservesBinaryCorrelationID(t *testing.T) {
+	writer := &kafkaWriterStub{}
+	producer := newProducer(writer, "events.default")
+	binaryCorr := []byte{0x01, 0x02, 0xff, 0xfe, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0}
+	payload := []byte(`{"correlationId":"utf8-fallback-id"}`)
+
+	err := producer.PublishToWithHeaders(
+		context.Background(),
+		"bus.validate.reply",
+		[]byte("utf8-fallback-id"),
+		payload,
+		[]kafka.Header{{Key: "kafka_correlationId", Value: binaryCorr}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.messages) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(writer.messages))
+	}
+	var kafkaCorrCount int
+	var gotKafkaCorr []byte
+	for _, h := range writer.messages[0].Headers {
+		if h.Key == "kafka_correlationId" {
+			kafkaCorrCount++
+			gotKafkaCorr = h.Value
+		}
+	}
+	if kafkaCorrCount != 1 {
+		t.Fatalf("expected exactly 1 kafka_correlationId header, got %d", kafkaCorrCount)
+	}
+	if !bytes.Equal(gotKafkaCorr, binaryCorr) {
+		t.Fatalf("expected binary correlationId %x, got %x", binaryCorr, gotKafkaCorr)
 	}
 }
