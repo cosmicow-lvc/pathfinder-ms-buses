@@ -60,19 +60,27 @@ func TestConsumerCommitsOnlyAfterHandlerSucceeds(t *testing.T) {
 	}
 }
 
-func TestConsumerDoesNotCommitWhenHandlerFails(t *testing.T) {
-	reader := &kafkaReaderStub{messages: []kafka.Message{{Offset: 7}}}
+func TestConsumerSkipsMessageWhenHandlerFails(t *testing.T) {
+	reader := &kafkaReaderStub{messages: []kafka.Message{{Offset: 7}, {Offset: 8}}}
 	consumer := newConsumer(reader)
 	handlerErr := errors.New("handler failed")
+	var processed []int64
 
-	err := consumer.Run(context.Background(), func(context.Context, kafka.Message) error {
-		return handlerErr
+	err := consumer.Run(context.Background(), func(_ context.Context, msg kafka.Message) error {
+		processed = append(processed, msg.Offset)
+		if msg.Offset == 7 {
+			return handlerErr
+		}
+		return nil
 	})
-	if !errors.Is(err, handlerErr) || !strings.Contains(err.Error(), "offset 7") {
-		t.Fatalf("expected handler error with offset, got %v", err)
+	if err != nil {
+		t.Fatalf("expected consumer to continue after handler error, got %v", err)
 	}
-	if len(reader.committed) != 0 {
-		t.Fatalf("failed message must not be committed: %+v", reader.committed)
+	if len(processed) != 2 || processed[0] != 7 || processed[1] != 8 {
+		t.Fatalf("expected both messages to be processed, got %v", processed)
+	}
+	if len(reader.committed) != 2 {
+		t.Fatalf("expected skipped and subsequent messages to be committed, got %+v", reader.committed)
 	}
 }
 

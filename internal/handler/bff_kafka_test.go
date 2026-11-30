@@ -264,6 +264,42 @@ func TestBFFKafkaHandlerExtractsCorrelationIDFromMessageKey(t *testing.T) {
 	}
 }
 
+func TestBFFKafkaHandlerPrioritizesKafkaCorrelationIDOverXCorrelationID(t *testing.T) {
+	svc := &bffServiceStub{}
+	publisher := &replyPublisherStub{}
+	h, err := NewBFFKafkaHandler(svc, publisher, []string{"bff.replies.v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		httpTraceID       = "8efdaffa-726e-4975-a435-a86497668a22"
+		kafkaCorrelation  = "3abba440-9746-4bd3-ac2d-db466b2e37e2"
+	)
+	msg := kafka.Message{
+		Topic: "buses.bus.list",
+		Headers: []kafka.Header{
+			{Key: "x-correlation-id", Value: []byte(httpTraceID)},
+			{Key: "kafka_correlationId", Value: []byte(kafkaCorrelation)},
+			{Key: "kafka_replyTopic", Value: []byte("bff.replies.v1")},
+		},
+		Value: []byte(`{}`),
+	}
+	if err := h.Handle(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if string(publisher.key) != kafkaCorrelation {
+		t.Fatalf("expected reply key %q (kafka_correlationId), got %q", kafkaCorrelation, string(publisher.key))
+	}
+	var response responseEnvelope
+	if err := json.Unmarshal(publisher.payload, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.CorrelationID != kafkaCorrelation {
+		t.Fatalf("expected response correlationId %q, got %q", kafkaCorrelation, response.CorrelationID)
+	}
+}
+
 func TestBFFKafkaHandlerFallsBackToDefaultReplyTopicWhenMissing(t *testing.T) {
 	svc := &bffServiceStub{}
 	publisher := &replyPublisherStub{}

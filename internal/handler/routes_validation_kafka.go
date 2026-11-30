@@ -67,24 +67,41 @@ func (h *RoutesValidationKafkaHandler) Handle(ctx context.Context, message kafka
 		}
 	}
 	if request.CorrelationID == "" {
-		request.CorrelationID = headerValue(message.Headers, "x-correlation-id")
+		request.CorrelationID = headerValue(message.Headers, "kafka_correlationId")
 		if request.CorrelationID == "" {
-			request.CorrelationID = headerValue(message.Headers, "kafka_correlationId")
+			request.CorrelationID = headerValue(message.Headers, "x-correlation-id")
+		}
+	}
+	if request.CorrelationID == "" {
+		if key := strings.TrimSpace(string(message.Key)); key != "" {
+			request.CorrelationID = key
 		}
 	}
 	if request.ReplyTo == "" {
 		request.ReplyTo = headerValue(message.Headers, "kafka_replyTopic")
+		if request.ReplyTo == "" {
+			request.ReplyTo = headerValue(message.Headers, "replyTopic")
+		}
 	}
 	if request.CorrelationID == "" {
 		if generated, err := newMessageID(); err == nil {
 			request.CorrelationID = generated
 		}
 	}
+	if request.ReplyTo == "" {
+		request.ReplyTo = h.defaultReplyTopic
+	}
 	if request.CorrelationID == "" || request.ReplyTo == "" {
 		return errors.New("Routes validation request is missing correlationId or replyTo")
 	}
 	if _, ok := h.allowedReplies[request.ReplyTo]; !ok {
 		return fmt.Errorf("reply topic %q is not allowed", request.ReplyTo)
+	}
+
+	if request.MessageID == "" {
+		if generated, err := newMessageID(); err == nil {
+			request.MessageID = generated
+		}
 	}
 
 	result := commandResult{err: domain.ErrInvalidInput}

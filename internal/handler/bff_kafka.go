@@ -111,9 +111,9 @@ func (h *BFFKafkaHandler) Handle(ctx context.Context, message kafka.Message) err
 		}
 	}
 	if request.CorrelationID == "" {
-		request.CorrelationID = headerValue(message.Headers, "x-correlation-id")
+		request.CorrelationID = headerValue(message.Headers, "kafka_correlationId")
 		if request.CorrelationID == "" {
-			request.CorrelationID = headerValue(message.Headers, "kafka_correlationId")
+			request.CorrelationID = headerValue(message.Headers, "x-correlation-id")
 		}
 	}
 	// NestJS ClientKafka sends the correlationId as the Kafka message key, not
