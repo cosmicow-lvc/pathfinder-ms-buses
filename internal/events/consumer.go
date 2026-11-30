@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/segmentio/kafka-go"
 )
@@ -50,7 +51,15 @@ func (c *Consumer) Run(ctx context.Context, handle func(context.Context, kafka.M
 			return fmt.Errorf("fetch kafka message: %w", err)
 		}
 		if err := handle(ctx, message); err != nil {
-			return fmt.Errorf("handle kafka message at offset %d: %w", message.Offset, err)
+			// A handler error is a business-level problem with one specific
+			// message (bad payload, reply publish failure, etc.). Log it and
+			// skip the message so the consumer stays alive for the next one.
+			// Infrastructure errors (fetch / commit) are still fatal below.
+			slog.Error("kafka handler error; skipping message",
+				"topic", message.Topic,
+				"offset", message.Offset,
+				"err", err,
+			)
 		}
 		if err := c.reader.CommitMessages(ctx, message); err != nil {
 			if errors.Is(err, context.Canceled) {

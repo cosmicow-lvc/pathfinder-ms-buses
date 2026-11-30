@@ -16,9 +16,10 @@ type RouteValidationService interface {
 }
 
 type RoutesValidationKafkaHandler struct {
-	service        RouteValidationService
-	publisher      KafkaReplyPublisher
-	allowedReplies map[string]struct{}
+	service           RouteValidationService
+	publisher         KafkaReplyPublisher
+	allowedReplies    map[string]struct{}
+	defaultReplyTopic string
 }
 
 func NewRoutesValidationKafkaHandler(
@@ -34,18 +35,23 @@ func NewRoutesValidationKafkaHandler(
 	}
 
 	allowedReplies := make(map[string]struct{}, len(replyTopics))
+	var defaultReplyTopic string
 	for _, topic := range replyTopics {
 		if topic = strings.TrimSpace(topic); topic != "" {
 			allowedReplies[topic] = struct{}{}
+			if defaultReplyTopic == "" {
+				defaultReplyTopic = topic
+			}
 		}
 	}
 	if len(allowedReplies) == 0 {
 		return nil, errors.New("at least one Kafka reply topic is required")
 	}
 	return &RoutesValidationKafkaHandler{
-		service:        svc,
-		publisher:      publisher,
-		allowedReplies: allowedReplies,
+		service:           svc,
+		publisher:         publisher,
+		allowedReplies:    allowedReplies,
+		defaultReplyTopic: defaultReplyTopic,
 	}, nil
 }
 
