@@ -32,9 +32,10 @@ type KafkaReplyPublisher interface {
 }
 
 type BFFKafkaHandler struct {
-	service        BFFService
-	publisher      KafkaReplyPublisher
-	allowedReplies map[string]struct{}
+	service           BFFService
+	publisher         KafkaReplyPublisher
+	allowedReplies    map[string]struct{}
+	defaultReplyTopic string
 }
 
 type requestEnvelope struct {
@@ -77,18 +78,23 @@ func NewBFFKafkaHandler(svc BFFService, publisher KafkaReplyPublisher, replyTopi
 	}
 
 	allowedReplies := make(map[string]struct{}, len(replyTopics))
+	var defaultReplyTopic string
 	for _, topic := range replyTopics {
 		if topic = strings.TrimSpace(topic); topic != "" {
 			allowedReplies[topic] = struct{}{}
+			if defaultReplyTopic == "" {
+				defaultReplyTopic = topic
+			}
 		}
 	}
 	if len(allowedReplies) == 0 {
 		return nil, errors.New("at least one Kafka reply topic is required")
 	}
 	return &BFFKafkaHandler{
-		service:        svc,
-		publisher:      publisher,
-		allowedReplies: allowedReplies,
+		service:           svc,
+		publisher:         publisher,
+		allowedReplies:    allowedReplies,
+		defaultReplyTopic: defaultReplyTopic,
 	}, nil
 }
 
@@ -110,13 +116,30 @@ func (h *BFFKafkaHandler) Handle(ctx context.Context, message kafka.Message) err
 			request.CorrelationID = headerValue(message.Headers, "kafka_correlationId")
 		}
 	}
+	// NestJS ClientKafka sends the correlationId as the Kafka message key, not
+	// in the JSON body or in a header. Try the key as a last-resort fallback.
+	if request.CorrelationID == "" {
+		if key := strings.TrimSpace(string(message.Key)); key != "" {
+			request.CorrelationID = key
+		}
+	}
 	if request.ReplyTo == "" {
 		request.ReplyTo = headerValue(message.Headers, "kafka_replyTopic")
+		if request.ReplyTo == "" {
+			request.ReplyTo = headerValue(message.Headers, "replyTopic")
+		}
 	}
 	if request.CorrelationID == "" {
 		if generated, err := newMessageID(); err == nil {
 			request.CorrelationID = generated
 		}
+	}
+	// Fall back to the first configured reply topic so that messages sent by
+	// clients that do not embed replyTo in the payload (e.g. NestJS ClientKafka
+	// using the default topic-per-service pattern) still receive a response
+	// instead of timing out silently on the caller side.
+	if request.ReplyTo == "" {
+		request.ReplyTo = h.defaultReplyTopic
 	}
 	if request.CorrelationID == "" || request.ReplyTo == "" {
 		return errors.New("BFF Kafka request is missing correlationId or replyTo")
@@ -125,6 +148,15 @@ func (h *BFFKafkaHandler) Handle(ctx context.Context, message kafka.Message) err
 		return fmt.Errorf("reply topic %q is not allowed", request.ReplyTo)
 	}
 
+	// Generate a messageId when the client does not supply one so that the
+	// request is still dispatched and a reply is published. Without this,
+	// the missing-messageId guard below would short-circuit to ErrInvalidInput
+	// and the caller would receive an error response rather than the result.
+	if request.MessageID == "" {
+		if generated, err := newMessageID(); err == nil {
+			request.MessageID = generated
+		}
+	}
 	var result commandResult
 	if request.MessageID == "" || request.Type == "" {
 		result = commandResult{err: domain.ErrInvalidInput}

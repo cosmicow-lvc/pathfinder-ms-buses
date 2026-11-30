@@ -198,7 +198,7 @@ func TestBFFKafkaHandlerRejectsUnapprovedReplyTopic(t *testing.T) {
 	}
 }
 
-func TestBFFKafkaHandlerRepliesInvalidRequestWithoutDispatch(t *testing.T) {
+func TestBFFKafkaHandlerGeneratesMessageIDWhenMissing(t *testing.T) {
 	svc := &bffServiceStub{}
 	publisher := &replyPublisherStub{}
 	h, err := NewBFFKafkaHandler(svc, publisher, []string{"bff.replies.v1"})
@@ -206,6 +206,8 @@ func TestBFFKafkaHandlerRepliesInvalidRequestWithoutDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// messageId is intentionally absent; the handler must auto-generate one and
+	// dispatch the command normally instead of returning INVALID_REQUEST.
 	request := `{
 		"correlationId":"f289fe5e-56c4-4a56-a439-23a03d4e4cc0",
 		"type":"bus.create.v1",
@@ -220,16 +222,77 @@ func TestBFFKafkaHandlerRepliesInvalidRequestWithoutDispatch(t *testing.T) {
 	if err := h.Handle(context.Background(), kafka.Message{Value: []byte(request)}); err != nil {
 		t.Fatal(err)
 	}
-	if svc.createdBus.ID != "" {
-		t.Fatal("invalid request must not execute a command")
+	if svc.called != "bus.create.v1" {
+		t.Fatalf("expected bus.create.v1 to be dispatched, got %q", svc.called)
 	}
 
 	var response responseEnvelope
 	if err := json.Unmarshal(publisher.payload, &response); err != nil {
 		t.Fatal(err)
 	}
-	if response.Error == nil || response.Error.Code != "INVALID_REQUEST" {
-		t.Fatalf("expected INVALID_REQUEST response, got %+v", response.Error)
+	if response.Error != nil {
+		t.Fatalf("expected successful response after auto-generating messageId, got %+v", response.Error)
+	}
+}
+
+func TestBFFKafkaHandlerExtractsCorrelationIDFromMessageKey(t *testing.T) {
+	svc := &bffServiceStub{}
+	publisher := &replyPublisherStub{}
+	h, err := NewBFFKafkaHandler(svc, publisher, []string{"bff.replies.v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const correlationID = "key-based-correlation-id"
+	// NestJS ClientKafka sends the correlationId as the Kafka message key with no
+	// corresponding field in the JSON body — the handler must pick it up from there.
+	body := `{
+		"messageId":"msg-1",
+		"type":"bus.list.v1",
+		"replyTo":"bff.replies.v1",
+		"data":{}
+	}`
+	msg := kafka.Message{
+		Key:   []byte(correlationID),
+		Value: []byte(body),
+	}
+	if err := h.Handle(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if string(publisher.key) != correlationID {
+		t.Fatalf("expected reply key %q (from message key), got %q", correlationID, string(publisher.key))
+	}
+}
+
+func TestBFFKafkaHandlerFallsBackToDefaultReplyTopicWhenMissing(t *testing.T) {
+	svc := &bffServiceStub{}
+	publisher := &replyPublisherStub{}
+	// First topic in the slice becomes the default fallback reply topic.
+	h, err := NewBFFKafkaHandler(svc, publisher, []string{"bff.replies.v1", "other.replies.v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// replyTo is absent from body and headers — the handler must fall back to the
+	// default configured reply topic instead of returning an error with no reply.
+	body := `{
+		"messageId":"msg-1",
+		"correlationId":"corr-1",
+		"type":"bus.list.v1",
+		"data":{}
+	}`
+	if err := h.Handle(context.Background(), kafka.Message{Value: []byte(body)}); err != nil {
+		t.Fatal(err)
+	}
+	if publisher.topic != "bff.replies.v1" {
+		t.Fatalf("expected reply to default topic bff.replies.v1, got %q", publisher.topic)
+	}
+	var response responseEnvelope
+	if err := json.Unmarshal(publisher.payload, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Error != nil {
+		t.Fatalf("expected successful response with default reply topic, got %+v", response.Error)
 	}
 }
 
