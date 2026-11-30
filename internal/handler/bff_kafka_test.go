@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/cosmicow-lvc/pathfinder-ms-buses/internal/domain"
@@ -16,10 +17,16 @@ type bffServiceStub struct {
 	createBusErr error
 	driverErr    error
 	called       string
+	calls        []string
+}
+
+func (s *bffServiceStub) record(op string) {
+	s.called = op
+	s.calls = append(s.calls, op)
 }
 
 func (s *bffServiceStub) CreateBus(_ context.Context, input domain.BusInput) (domain.Bus, error) {
-	s.called = "bus.create.v1"
+	s.record("bus.create.v1")
 	s.createdBus = domain.Bus{
 		ID:       "123e4567-e89b-12d3-a456-426614174002",
 		DriverID: input.DriverID,
@@ -31,17 +38,17 @@ func (s *bffServiceStub) CreateBus(_ context.Context, input domain.BusInput) (do
 }
 
 func (s *bffServiceStub) GetBus(_ context.Context, id string) (domain.Bus, error) {
-	s.called = "bus.get.v1"
+	s.record("bus.get.v1")
 	return domain.Bus{ID: id}, nil
 }
 
 func (s *bffServiceStub) ListBuses(context.Context) ([]domain.Bus, error) {
-	s.called = "bus.list.v1"
+	s.record("bus.list.v1")
 	return []domain.Bus{}, nil
 }
 
 func (s *bffServiceStub) UpdateBus(_ context.Context, id string, input domain.BusInput) (domain.Bus, error) {
-	s.called = "bus.update.v1"
+	s.record("bus.update.v1")
 	return domain.Bus{
 		ID:       id,
 		DriverID: input.DriverID,
@@ -52,32 +59,32 @@ func (s *bffServiceStub) UpdateBus(_ context.Context, id string, input domain.Bu
 }
 
 func (s *bffServiceStub) DeleteBus(context.Context, string) error {
-	s.called = "bus.delete.v1"
+	s.record("bus.delete.v1")
 	return nil
 }
 
 func (s *bffServiceStub) CreateDriver(_ context.Context, input domain.DriverInput) (domain.Driver, error) {
-	s.called = "driver.create.v1"
+	s.record("driver.create.v1")
 	return domain.Driver{Nombre: input.Nombre}, s.driverErr
 }
 
 func (s *bffServiceStub) GetDriver(_ context.Context, id string) (domain.Driver, error) {
-	s.called = "driver.get.v1"
+	s.record("driver.get.v1")
 	return domain.Driver{ID: id}, nil
 }
 
 func (s *bffServiceStub) ListDrivers(context.Context) ([]domain.Driver, error) {
-	s.called = "driver.list.v1"
+	s.record("driver.list.v1")
 	return []domain.Driver{}, nil
 }
 
 func (s *bffServiceStub) UpdateDriver(_ context.Context, id string, input domain.DriverUpdateInput) (domain.Driver, error) {
-	s.called = "driver.update.v1"
+	s.record("driver.update.v1")
 	return domain.Driver{ID: id, Nombre: input.Nombre}, nil
 }
 
 func (s *bffServiceStub) DeactivateDriver(_ context.Context, id string) (domain.Driver, error) {
-	s.called = "driver.deactivate.v1"
+	s.record("driver.deactivate.v1")
 	return domain.Driver{ID: id}, nil
 }
 
@@ -222,8 +229,8 @@ func TestBFFKafkaHandlerGeneratesMessageIDWhenMissing(t *testing.T) {
 	if err := h.Handle(context.Background(), kafka.Message{Value: []byte(request)}); err != nil {
 		t.Fatal(err)
 	}
-	if svc.called != "bus.create.v1" {
-		t.Fatalf("expected bus.create.v1 to be dispatched, got %q", svc.called)
+	if !slices.Contains(svc.calls, "bus.create.v1") {
+		t.Fatalf("expected bus.create.v1 to be dispatched, got %v", svc.calls)
 	}
 
 	var response responseEnvelope
@@ -297,6 +304,84 @@ func TestBFFKafkaHandlerPrioritizesKafkaCorrelationIDOverXCorrelationID(t *testi
 	}
 	if response.CorrelationID != kafkaCorrelation {
 		t.Fatalf("expected response correlationId %q, got %q", kafkaCorrelation, response.CorrelationID)
+	}
+}
+
+func TestBFFKafkaHandlerDriverListReturnsArrayForNonV1AndItemsForV1(t *testing.T) {
+	svc := &bffServiceStub{}
+	publisher := &replyPublisherStub{}
+	h, err := NewBFFKafkaHandler(svc, publisher, []string{"bff.replies.v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-.v1 (NestJS BFF): must return a JSON array directly, not {"items": [...]}
+	msg := kafka.Message{
+		Topic: "buses.driver.list",
+		Headers: []kafka.Header{
+			{Key: "kafka_correlationId", Value: []byte("corr-1")},
+			{Key: "kafka_replyTopic", Value: []byte("bff.replies.v1")},
+		},
+		Value: []byte(`{}`),
+	}
+	if err := h.Handle(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var rawResp struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(publisher.payload, &rawResp); err != nil {
+		t.Fatal(err)
+	}
+	var drivers []domain.Driver
+	if err := json.Unmarshal(rawResp.Data, &drivers); err != nil {
+		t.Fatalf("expected direct JSON array for buses.driver.list, got %s: %v", string(rawResp.Data), err)
+	}
+
+	// .v1: must still wrap in {"items": [...]}
+	v1Req := `{"messageId":"m1","correlationId":"c1","type":"driver.list.v1","replyTo":"bff.replies.v1","data":{}}`
+	if err := h.Handle(context.Background(), kafka.Message{Value: []byte(v1Req)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(publisher.payload, &rawResp); err != nil {
+		t.Fatal(err)
+	}
+	var wrapped struct {
+		Items []domain.Driver `json:"items"`
+	}
+	if err := json.Unmarshal(rawResp.Data, &wrapped); err != nil || wrapped.Items == nil {
+		t.Fatalf("expected {items: [...]} for driver.list.v1, got %s: %v", string(rawResp.Data), err)
+	}
+}
+
+func TestBFFKafkaHandlerHydratesBusDriver(t *testing.T) {
+	svc := &bffServiceStub{}
+	publisher := &replyPublisherStub{}
+	h, err := NewBFFKafkaHandler(svc, publisher, []string{"bff.replies.v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const driverID = "123e4567-e89b-12d3-a456-426614174000"
+	msg := kafka.Message{
+		Topic: "buses.bus.create",
+		Headers: []kafka.Header{
+			{Key: "kafka_correlationId", Value: []byte("corr-bus")},
+			{Key: "kafka_replyTopic", Value: []byte("bff.replies.v1")},
+		},
+		Value: []byte(`{"driverId":"` + driverID + `","patente":"AB-123","empresa":"Empresa","estado":"ACTIVO"}`),
+	}
+	if err := h.Handle(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	var rawResp struct {
+		Data domain.Bus `json:"data"`
+	}
+	if err := json.Unmarshal(publisher.payload, &rawResp); err != nil {
+		t.Fatal(err)
+	}
+	if rawResp.Data.Driver == nil || rawResp.Data.Driver.ID != driverID {
+		t.Fatalf("expected hydrated bus.driver with ID %q, got %+v", driverID, rawResp.Data.Driver)
 	}
 }
 
@@ -377,8 +462,8 @@ func TestBFFKafkaHandlerDispatchesAllSupportedOperations(t *testing.T) {
 			if wantCalled == "" {
 				wantCalled = tt.name
 			}
-			if svc.called != wantCalled {
-				t.Fatalf("expected operation %q to be dispatched, got %q", wantCalled, svc.called)
+			if !slices.Contains(svc.calls, wantCalled) {
+				t.Fatalf("expected operation %q to be dispatched, got %v", wantCalled, svc.calls)
 			}
 			var response responseEnvelope
 			if err := json.Unmarshal(publisher.payload, &response); err != nil {

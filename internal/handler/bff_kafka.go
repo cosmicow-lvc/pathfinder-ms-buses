@@ -209,7 +209,12 @@ func (h *BFFKafkaHandler) dispatch(ctx context.Context, request requestEnvelope)
 		var input domain.BusInput
 		err = decodeData(request.Data, &input)
 		if err == nil {
-			data, err = h.service.CreateBus(ctx, input)
+			var bus domain.Bus
+			bus, err = h.service.CreateBus(ctx, input)
+			if err == nil {
+				h.hydrateBusDriver(ctx, &bus)
+				data = bus
+			}
 		}
 	case "bus.get.v1", "buses.bus.get", "bus.get":
 		var input struct {
@@ -217,7 +222,12 @@ func (h *BFFKafkaHandler) dispatch(ctx context.Context, request requestEnvelope)
 		}
 		err = decodeData(request.Data, &input)
 		if err == nil {
-			data, err = h.service.GetBus(ctx, input.BusID)
+			var bus domain.Bus
+			bus, err = h.service.GetBus(ctx, input.BusID)
+			if err == nil {
+				h.hydrateBusDriver(ctx, &bus)
+				data = bus
+			}
 		}
 	case "bus.list.v1", "buses.bus.list", "bus.list":
 		var buses []domain.Bus
@@ -252,6 +262,7 @@ func (h *BFFKafkaHandler) dispatch(ctx context.Context, request requestEnvelope)
 				}
 				buses = filtered
 			}
+			h.hydrateBusesDrivers(ctx, buses)
 		}
 		if strings.HasSuffix(request.Type, ".v1") {
 			data = struct {
@@ -267,7 +278,12 @@ func (h *BFFKafkaHandler) dispatch(ctx context.Context, request requestEnvelope)
 		}
 		err = decodeData(request.Data, &input)
 		if err == nil {
-			data, err = h.service.UpdateBus(ctx, input.BusID, input.BusInput)
+			var bus domain.Bus
+			bus, err = h.service.UpdateBus(ctx, input.BusID, input.BusInput)
+			if err == nil {
+				h.hydrateBusDriver(ctx, &bus)
+				data = bus
+			}
 		}
 	case "buses.bus.change-status", "bus.change-status":
 		var input struct {
@@ -285,12 +301,16 @@ func (h *BFFKafkaHandler) dispatch(ctx context.Context, request requestEnvelope)
 			statusCtx := domain.WithCorrelationID(ctx, request.CorrelationID)
 			bus, err = h.service.GetBus(statusCtx, id)
 			if err == nil {
-				data, err = h.service.UpdateBus(statusCtx, id, domain.BusInput{
+				bus, err = h.service.UpdateBus(statusCtx, id, domain.BusInput{
 					DriverID: bus.DriverID,
 					Patente:  bus.Patente,
 					Empresa:  bus.Empresa,
 					Estado:   input.Estado,
 				})
+				if err == nil {
+					h.hydrateBusDriver(statusCtx, &bus)
+					data = bus
+				}
 			}
 		}
 	case "bus.delete.v1", "buses.bus.delete", "bus.delete":
@@ -321,9 +341,16 @@ func (h *BFFKafkaHandler) dispatch(ctx context.Context, request requestEnvelope)
 	case "driver.list.v1", "buses.driver.list", "driver.list":
 		var drivers []domain.Driver
 		drivers, err = h.service.ListDrivers(ctx)
-		data = struct {
-			Items []domain.Driver `json:"items"`
-		}{Items: drivers}
+		if drivers == nil {
+			drivers = []domain.Driver{}
+		}
+		if strings.HasSuffix(request.Type, ".v1") {
+			data = struct {
+				Items []domain.Driver `json:"items"`
+			}{Items: drivers}
+		} else {
+			data = drivers
+		}
 	case "driver.update.v1", "buses.driver.update", "driver.update":
 		var input struct {
 			DriverID string `json:"driverId"`
@@ -473,4 +500,37 @@ func publishReply(
 		}
 	}
 	return publisher.PublishTo(ctx, topic, key, payload)
+}
+
+func (h *BFFKafkaHandler) hydrateBusDriver(ctx context.Context, bus *domain.Bus) {
+	if bus == nil || bus.Driver != nil || bus.DriverID == "" {
+		return
+	}
+	driver, err := h.service.GetDriver(ctx, bus.DriverID)
+	if err != nil {
+		return
+	}
+	bus.Driver = &driver
+}
+
+func (h *BFFKafkaHandler) hydrateBusesDrivers(ctx context.Context, buses []domain.Bus) {
+	if len(buses) == 0 {
+		return
+	}
+	drivers, err := h.service.ListDrivers(ctx)
+	if err != nil {
+		return
+	}
+	byID := make(map[string]domain.Driver, len(drivers))
+	for _, d := range drivers {
+		byID[d.ID] = d
+	}
+	for i := range buses {
+		if buses[i].Driver == nil && buses[i].DriverID != "" {
+			if d, ok := byID[buses[i].DriverID]; ok {
+				driverCopy := d
+				buses[i].Driver = &driverCopy
+			}
+		}
+	}
 }
